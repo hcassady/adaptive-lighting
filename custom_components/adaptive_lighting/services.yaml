@@ -164,6 +164,15 @@ change_switch_settings:
       required: false
       selector:
         boolean: null
+    dim_to_warm:
+      description: 'How much warmer each light gets as it dims, like an incandescent bulb. The adaptive color temperature applies at 100% brightness; at 12.5% and below its mireds are this percentage higher. 0 disables it. To keep a light''s color following a brightness you set, use `take_over_control_mode: pause_changed`. 🕯️'
+      required: false
+      example: 50
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: '%'
     prefer_rgb_color:
       description: Whether to prefer RGB color adjustment over light color temperature when possible. 🌈
       required: false

@@ -39,6 +39,7 @@ https://github.com/basnijholt/adaptive-lighting/assets/6897215/68908f7d-fbf1-499
 - [:control_knobs: Core Concepts](#control_knobs-core-concepts)
   - [:control_knobs: Regain Manual Control](#control_knobs-regain-manual-control)
   - [:level_slider: Intensity](#level_slider-intensity)
+  - [:candle: Dim to Warm](#candle-dim-to-warm)
 - [:gear: Configuration](#gear-configuration)
   - [:memo: Options](#memo-options)
   - [Full YAML Configuration Example](#full-yaml-configuration-example)
@@ -339,6 +340,35 @@ The sleep endpoint can go below `min_brightness`. Lowering intensity dims and wa
 Changes affect eligible, already-on lights and preserve manual control. Restarts restore intensity before adaptation and respect `only_once`; moving the dial explicitly adapts immediately. Runtime settings resets preserve intensity. Disabling the dial immediately restores the switch’s 100% target; eligible lights that are already on pick it up on the next adaptation, normally at the next interval or reload. See [Intensity](https://adaptive-lighting.nijho.lt/advanced/intensity/) for interactions and the existing helper-automation alternative.
 <!-- SECTION:intensity:END -->
 
+<!-- SECTION:dim-to-warm:START -->
+### :candle: Dim to Warm
+
+Incandescent bulbs get warmer as you dim them, and so do lights that use Apple HomeKit's Adaptive Lighting. Set `dim_to_warm` to get the same effect on top of the daily color temperature curve. It is `0` (off) by default.
+
+The adaptive color temperature, between `min_color_temp` and `max_color_temp`, then applies to a light at 100% brightness. As the light dims to 12.5%, its color temperature in mireds rises linearly by `dim_to_warm` percent. Below 12.5% it stays the same:
+
+```
+mireds = adaptive_mireds × (1 + dim_to_warm / 100 × dimmed)
+dimmed = (100 - brightness) / 87.5, limited to 0–1
+```
+
+For example, with `dim_to_warm: 50`:
+
+| Adaptive color temperature | 100% brightness | 50% brightness | 12.5% brightness and below |
+| -------------------------- | --------------- | -------------- | -------------------------- |
+| 5000 K (midday)            | 5000 K          | 3889 K         | 3333 K                     |
+| 3000 K (evening)           | 3000 K          | 2333 K         | 2000 K                     |
+
+Every light gets the color for its own brightness, whether Adaptive Lighting, you, or an automation set it:
+
+- **Keep the brightness you set:** use `take_over_control_mode: pause_changed`. Changing the brightness then pauses only the brightness, and the color keeps following both the brightness and the sun. With the default `pause_all`, any manual change also pauses the color. Turning the light off and on resumes the adaptive brightness, and so does `autoreset_control_seconds`.
+- **Turn on at a chosen brightness:** also use `adapt_only_on_bare_turn_on: true`, or turn off the profile's **Adapt Brightness** switch.
+- **Changes in Home Assistant:** the color is part of the same command, so there is no visible delay. With `separate_turn_on_commands: true`, or when `intercept` doesn't apply, it follows in a second command.
+- **Physical dimmers and other apps:** the color follows shortly after the light reports its new brightness. Use `detect_non_ha_changes: true` as well to keep that brightness.
+
+You may want to raise `min_color_temp`, because that is now the color of a fully bright light in the evening. A light never goes below its own warmest color temperature. Sleep mode and `only_once` profiles don't react to brightness changes.
+<!-- SECTION:dim-to-warm:END -->
+
 ## :gear: Configuration
 
 - **UI:** Open **Settings → Devices & Services → Adaptive Lighting**, then choose **Configure** for your profile. No `configuration.yaml` entry is needed.
@@ -372,6 +402,7 @@ The options and defaults below apply to both YAML and UI setup.
 | `max_brightness`                            | Maximum brightness percentage. 💡                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | `100`          | `int` 1-100                             |
 | `min_color_temp`                            | Warmest color temperature in Kelvin. 🔥                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `2000`         | `int` 1000-10000                        |
 | `max_color_temp`                            | Coldest color temperature in Kelvin. ❄️                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `5500`         | `int` 1000-10000                        |
+| `dim_to_warm`                               | How much warmer each light gets as it dims, like an incandescent bulb. The adaptive color temperature applies at 100% brightness; at 12.5% and below its mireds are this percentage higher. 0 disables it. To keep a light's color following a brightness you set, use `take_over_control_mode: pause_changed`. 🕯️                                                                                                                                                                                                                                                                                                                                                                                                     | `0`            | `int` 0-100                             |
 | `prefer_rgb_color`                          | Whether to prefer RGB color adjustment over light color temperature when possible. 🌈                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `False`        | `bool`                                  |
 | `use_xy_for_color_temp`                     | Send CIE `xy_color` on the Planckian locus instead of `rgb_color` for color temperature adaptation on lights that support `xy` but not `color_temp`. Ignored when `prefer_rgb_color` is enabled or when using the RGB sleep color.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | `False`        | `bool`                                  |
 | `sleep_brightness`                          | Brightness percentage of lights in sleep mode. 😴                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | `1`            | `int` 1-100                             |

@@ -116,7 +116,11 @@ from .adaptation_utils import (
     prepare_adaptation_data,
     rgb_comparison_target,
 )
-from .color_and_brightness import SunLightSettings, color_temperature_to_planckian_xy
+from .color_and_brightness import (
+    SunLightSettings,
+    color_temperature_to_planckian_xy,
+    dim_to_warm_kelvin,
+)
 from .const import (
     ADAPT_BRIGHTNESS_SWITCH,
     ADAPT_COLOR_SWITCH,
@@ -135,6 +139,7 @@ from .const import (
     CONF_COLOR_TEMP_MODE_TIME_LIGHT,
     CONF_DETECT_COLOR_MODE_CHANGES,
     CONF_DETECT_NON_HA_CHANGES,
+    CONF_DIM_TO_WARM,
     CONF_EXPAND_LIGHT_GROUPS,
     CONF_INCLUDE_CONFIG_IN_ATTRIBUTES,
     CONF_INITIAL_TRANSITION,
@@ -250,6 +255,13 @@ RGB_REDMEAN_CHANGE = 80  # ≈10% of total range
 # lights can report the new state later than the transition itself takes, see
 # #1655 (a Hue light took up to ~1.4 s to report a 1 s transition).
 SEND_TRANSITION_GRACE = 1
+
+# Seconds the brightness must stay unchanged before `dim_to_warm` reacts to a
+# reported change, because lights and held dimmer buttons report every step.
+DIM_TO_WARM_DELAY = 0.5
+# Smallest color temperature error worth correcting right away. This is about
+# the just noticeable difference; the next interval corrects anything smaller.
+DIM_TO_WARM_MIN_MIRED_CHANGE = 5
 
 
 # Keep a short domain version for the context instances (which can only be 36 chars)
@@ -795,6 +807,47 @@ def _requested_control_attributes(
     return requested
 
 
+def _requested_brightness(params: ServiceData, state: State) -> int | None:
+    """Resolve the brightness (0-255) in `light.turn_on` parameters, as HA does."""
+    if (brightness := params.get(ATTR_BRIGHTNESS)) is not None:
+        return brightness
+    # HA applies brightness steps from zero when turning on.
+    current = state.attributes.get(ATTR_BRIGHTNESS) if state.state == STATE_ON else None
+    current = current or 0
+    if (step := params.get(ATTR_BRIGHTNESS_STEP)) is not None:
+        brightness = current + step
+    elif (step_pct := params.get(ATTR_BRIGHTNESS_STEP_PCT)) is not None:
+        brightness = round((round(current / 255 * 100) + step_pct) / 100 * 255)
+    else:
+        return None
+    return max(0, min(255, brightness))
+
+
+def _color_mireds(service_data: Mapping[str, Any]) -> float | None:
+    """Approximate the color temperature of an adaptive color target in mireds."""
+    if (kelvin := service_data.get(ATTR_COLOR_TEMP_KELVIN)) is None:
+        if (xy := service_data.get(ATTR_XY_COLOR)) is None:
+            if (rgb := service_data.get(ATTR_RGB_COLOR)) is None:
+                return None
+            xy = color_RGB_to_xy(*rgb)
+        kelvin = color_xy_to_temperature(*xy)
+    return 1_000_000 / kelvin if kelvin > 0 else None
+
+
+def _replace_targets(service_data: ServiceData, entity_ids: list[str]) -> ServiceData:
+    """Point the service data at exactly these entity IDs."""
+    for target_key in (
+        ATTR_ENTITY_ID,
+        ATTR_AREA_ID,
+        ATTR_DEVICE_ID,
+        ATTR_FLOOR_ID,
+        ATTR_LABEL_ID,
+    ):
+        service_data.pop(target_key, None)
+    service_data[ATTR_ENTITY_ID] = entity_ids
+    return service_data
+
+
 def _clamp_color_temp_kelvin(kelvin: float, state: State) -> float:
     """Limit the temperature to the light's advertised Kelvin range."""
     return clamp(
@@ -1115,6 +1168,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         self._only_once = data[CONF_ONLY_ONCE]
         self._prefer_rgb_color = data[CONF_PREFER_RGB_COLOR]
         self._use_xy_for_color_temp = data[CONF_USE_XY_FOR_COLOR_TEMP]
+        self._dim_to_warm: int = data[CONF_DIM_TO_WARM]
         self._separate_turn_on_commands = data[CONF_SEPARATE_TURN_ON_COMMANDS]
         self._transition: int = data[CONF_TRANSITION]
         self._adapt_delay = data[CONF_ADAPT_DELAY]
@@ -1515,8 +1569,13 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         force: bool = False,
         context: Context | None = None,
         already_applied: LightControlAttributes = LightControlAttributes.NONE,
+        requested_brightness: int | None = None,
     ) -> AdaptationData | None:
-        """Prepare `AdaptationData` for adapting a light."""
+        """Prepare `AdaptationData` for adapting a light.
+
+        `requested_brightness` is the brightness (0-255) that someone else is
+        setting the light to, which `dim_to_warm` needs to pick the color.
+        """
         adaptation_attributes = self.manager.get_adaption_control_attributes(
             self,
             light,
@@ -1566,6 +1625,11 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
                     features,
                     prefer_rgb_color,
                     transition,
+                    brightness=self._expected_brightness(
+                        state,
+                        adapt_brightness=adapt_brightness,
+                        requested=requested_brightness,
+                    ),
                 )
                 if adapt_color
                 else {}
@@ -1636,15 +1700,86 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             and not self._sleep_rgb_active
         )
 
+    def _expected_brightness(
+        self,
+        state: State,
+        *,
+        adapt_brightness: bool,
+        requested: int | None = None,
+    ) -> int | None:
+        """Return the brightness (0-255) a light will have once it is adapted.
+
+        A light that turns on without a brightness normally returns to its last one.
+        """
+        if not self._dim_to_warm or "brightness" not in _supported_features(state):
+            return None
+        if adapt_brightness:
+            return round(255 * self._settings["brightness_pct"] / 100)
+        if requested is not None:
+            return requested
+        if state.state == STATE_ON:
+            return state.attributes.get(ATTR_BRIGHTNESS)
+        turned_off = self.manager.on_to_off_event.get(state.entity_id)
+        last_on = turned_off.data["old_state"] if turned_off is not None else None
+        return last_on.attributes.get(ATTR_BRIGHTNESS) if last_on is not None else None
+
+    def can_dim_to_warm(self, light: str) -> bool:
+        """Whether this light's color should follow a change of its brightness."""
+        return bool(
+            self._dim_to_warm
+            and self.is_on
+            and not self._only_once
+            and not self.sleep_mode_switch.is_on
+            and LightControlAttributes.COLOR
+            in self.manager.get_adaption_control_attributes(self, light),
+        )
+
+    def dim_to_warm_target(
+        self,
+        state: State,
+        brightness: int,
+        transition: int,
+    ) -> ServiceData:
+        """Return the color that belongs to a light at this brightness (0-255)."""
+        self._settings = self._sun_light_settings.get_settings(
+            self.sleep_mode_switch.is_on,
+            transition,
+        )
+        return self._color_adaptation_target(
+            state,
+            _supported_features(state),
+            self._prefer_rgb_color,
+            transition,
+            brightness=brightness,
+        )
+
     def _color_adaptation_target(
         self,
         state: State,
         features: set[str],
         prefer_rgb_color: bool,
         transition: int,
+        *,
+        brightness: int | None = None,
     ) -> ServiceData:
-        """Select a native color target from the current adaptation settings."""
+        """Select a native color target from the current adaptation settings.
+
+        `brightness` (0-255) only matters for `dim_to_warm`.
+        """
         use_rgb = self._prefers_rgb_color(prefer_rgb_color)
+        color_temp_kelvin = self._settings["color_temp_kelvin"]
+        # Sleep mode asks for one specific color, whatever the brightness.
+        dim_to_warm = (
+            self._dim_to_warm > 0
+            and brightness is not None
+            and not self.sleep_mode_switch.is_on
+        )
+        if dim_to_warm:
+            color_temp_kelvin = dim_to_warm_kelvin(
+                color_temp_kelvin,
+                100 * brightness / 255,
+                self._dim_to_warm,
+            )
         if "color_temp" in features and not (use_rgb and "color" in features):
             _LOGGER.debug(
                 "%s: Setting color_temp of light %s",
@@ -1653,7 +1788,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             )
             return {
                 ATTR_COLOR_TEMP_KELVIN: _clamp_color_temp_kelvin(
-                    self._settings["color_temp_kelvin"],
+                    color_temp_kelvin,
                     state,
                 ),
             }
@@ -1665,9 +1800,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
                 state.entity_id,
             )
             return {
-                ATTR_XY_COLOR: color_temperature_to_planckian_xy(
-                    self._settings["color_temp_kelvin"],
-                ),
+                ATTR_XY_COLOR: color_temperature_to_planckian_xy(color_temp_kelvin),
             }
         if "color" in features:
             _LOGGER.debug(
@@ -1676,6 +1809,10 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
                 state.entity_id,
             )
             settings = self._settings
+            # A blend towards the RGB sleep color isn't a color temperature.
+            if dim_to_warm and not settings["force_rgb_color"]:
+                r, g, b = color_temperature_to_rgb(color_temp_kelvin)
+                return {ATTR_RGB_COLOR: (round(r), round(g), round(b))}
             if planckian_xy and settings["force_rgb_color"]:
                 # Blending requires RGB, but only native XY recipients use the
                 # Planckian white point as the starting color.
@@ -1695,6 +1832,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         adapt_color: bool | None = None,
         prefer_rgb_color: bool | None = None,
         force: bool = False,
+        requested_brightness: int | None = None,
     ) -> None:
         if (lock := self.manager.turn_off_locks.get(light)) and lock.locked():
             _LOGGER.debug("%s: '%s' is locked", self._name, light)
@@ -1708,6 +1846,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             prefer_rgb_color,
             force,
             context,
+            requested_brightness=requested_brightness,
         )
         if data is None:
             return  # nothing to adapt
@@ -2305,6 +2444,11 @@ class AdaptiveLightingManager:
         self.transition_timers: dict[str, _AsyncSingleShotTimer] = {}
         self.pending_transition_context_ids: dict[str, str] = {}
 
+        # Track `dim_to_warm` colors that still have to be sent, and the
+        # brightness they are for if a service call told us
+        self.dim_to_warm_timers: dict[str, _AsyncSingleShotTimer] = {}
+        self.dim_to_warm_requests: dict[str, int] = {}
+
         # Track _execute_cancellable_adaptation_calls tasks
         self.adaptation_tasks: set[asyncio.Task[None]] = set()
 
@@ -2602,22 +2746,6 @@ class AdaptiveLightingManager:
             skipped,
         )
 
-        def modify_service_data(
-            service_data: ServiceData,
-            entity_ids: list[str],
-        ) -> dict[str, Any]:
-            """Modify the service data to contain the entity IDs."""
-            for target_key in (
-                ATTR_ENTITY_ID,
-                ATTR_AREA_ID,
-                ATTR_DEVICE_ID,
-                ATTR_FLOOR_ID,
-                ATTR_LABEL_ID,
-            ):
-                service_data.pop(target_key, None)
-            service_data[ATTR_ENTITY_ID] = entity_ids
-            return service_data
-
         # Intercept the call for first switch and call _adapt_light for the rest
         has_intercepted = False  # Can only intercept a turn_on call once
         partitions = None
@@ -2654,7 +2782,7 @@ class AdaptiveLightingManager:
                         switch=switch,
                         transition=transition,
                         call=call,
-                        data=modify_service_data(service_data, _entity_ids),
+                        data=_replace_targets(service_data, _entity_ids),
                         caller_axes=requested,
                         planckian_xy=planckian_xy,
                         preserve_color=preserve_color,
@@ -2689,7 +2817,8 @@ class AdaptiveLightingManager:
         if skipped:
             if not has_intercepted:
                 assert set(skipped) == set(entity_ids)
-                return None  # Keep the original call and its targets
+                # Keep the original call and its targets, unless they need a color.
+                return self._dim_to_warm_intercept(call, service_data, entity_ids)
             context = self.create_context(
                 "skipped",
                 parent=call.context,
@@ -2719,6 +2848,212 @@ class AdaptiveLightingManager:
                 return [*(partitions or []), replay]
             await replay()
         return partitions
+
+    def _dim_to_warm_switch(self, light: str) -> AdaptiveSwitch | None:
+        """Find the profile that keeps this light's color matched to its brightness."""
+        return next(
+            (
+                switch
+                for switch in _loaded_switches(self.hass)
+                if light in switch.lights and switch.can_dim_to_warm(light)
+            ),
+            None,
+        )
+
+    def _dim_to_warm_intercept(
+        self,
+        call: ServiceCall,
+        service_data: ServiceData,
+        entity_ids: list[str],
+    ) -> list[ServiceCallDispatch] | None:
+        """Add the matching colors to a call that only changes the brightness.
+
+        One command prevents a visible color change after dimming, and is easier
+        on the network and on bulbs that abort a fade when they get another command.
+        Lights that need different colors get their own call.
+        """
+        params = service_data[CONF_PARAMS]
+        if (
+            call.service != SERVICE_TURN_ON
+            or _requested_control_attributes(self.hass, params)
+            != LightControlAttributes.BRIGHTNESS
+        ):
+            return None
+
+        # Lights grouped by the color to add, where `None` leaves the call as it is.
+        groups: dict[tuple[str, Any] | None, list[str]] = {}
+        for light in entity_ids:
+            color = self._dim_to_warm_color(
+                light,
+                params,
+                single_light=len(entity_ids) == 1,
+            )
+            groups.setdefault(color, []).append(light)
+        if not groups.keys() - {None}:
+            return None
+
+        # The original call keeps the lights without a color, or else the first group.
+        in_place = None if None in groups else next(iter(groups))
+        original_params = dict(params)
+        dispatches: list[ServiceCallDispatch] = []
+        for color, lights in groups.items():
+            if color is None:
+                continue
+            attribute, value = color
+            context = call.context
+            if color == in_place:
+                added: dict[str, Any] = {attribute: value}
+                preprocess_turn_on_alternatives(self.hass, added)
+                params.update(added)
+            else:
+                context = self.create_context(
+                    "intercept",
+                    parent=call.context,
+                    user_id=call.context.user_id,
+                )
+                dispatches.append(
+                    partial(
+                        self.hass.services.async_call,
+                        LIGHT_DOMAIN,
+                        call.service,
+                        {**original_params, ATTR_ENTITY_ID: lights, attribute: value},
+                        blocking=True,
+                        context=context,
+                    ),
+                )
+            for light in lights:
+                # Neither an older command nor a follow-up may replace this color.
+                self.cancel_ongoing_adaptation_calls(light)
+                self._cancel_dim_to_warm(light)
+                # This call also ends any fade that is still in progress.
+                self._cancel_transition_timer(light)
+                self.last_service_data.get(light, {}).pop(ATTR_TRANSITION, None)
+                state = self.hass.states.get(light)
+                assert state is not None
+                if target := self._intercepted_adaptation_target(
+                    state,
+                    {**original_params, attribute: value},
+                    LightControlAttributes.COLOR,
+                ):
+                    self.record_adaptation_command(
+                        {ATTR_ENTITY_ID: light, **target},
+                        context.id,
+                        transition_grace=SEND_TRANSITION_GRACE,
+                    )
+        if dispatches:
+            _replace_targets(service_data, groups[in_place])
+        return dispatches or None
+
+    def _dim_to_warm_color(
+        self,
+        light: str,
+        params: ServiceData,
+        *,
+        single_light: bool,
+    ) -> tuple[str, Any] | None:
+        """Return the color to add to a brightness call, or schedule it for later."""
+        state = self.hass.states.get(light)
+        if (
+            state is None
+            or state.state not in (STATE_ON, STATE_OFF)
+            or not (brightness := _requested_brightness(params, state))
+            or (switch := self._dim_to_warm_switch(light)) is None
+            # HA makes another call with the members of the group.
+            or (switch._expand_light_groups_flag and _is_light_group(state))
+        ):
+            return None
+        if (
+            switch._intercept
+            and not switch._separate_turn_on_commands
+            and (single_light or switch._multi_light_intercept)
+        ):
+            transition = params.get(ATTR_TRANSITION, switch.initial_transition)
+            target = switch.dim_to_warm_target(state, brightness, transition)
+            if not target:
+                return None
+            attribute, value = next(iter(target.items()))
+            # Configured RGB can be a list.
+            return attribute, tuple(value) if isinstance(value, list) else value
+        if state.state == STATE_ON:
+            # Lights that turn on are adapted once they report being on.
+            self.dim_to_warm_requests[light] = brightness
+            self._schedule_dim_to_warm(
+                light,
+                params.get(ATTR_TRANSITION, 0) + switch._send_split_delay / 1000,
+            )
+        return None
+
+    def _schedule_dim_to_warm(self, light: str, delay: float) -> None:
+        async def follow_up() -> None:
+            # The follow-up may have to schedule itself again.
+            self.dim_to_warm_timers.pop(light, None)
+            await self._dim_to_warm_follow_up(light)
+
+        self._handle_timer(light, self.dim_to_warm_timers, delay, follow_up)
+
+    def _cancel_dim_to_warm(self, light: str) -> None:
+        self.dim_to_warm_requests.pop(light, None)
+        if timer := self.dim_to_warm_timers.pop(light, None):
+            timer.cancel()
+
+    @callback
+    def _dim_to_warm_reported(self, light: str) -> None:
+        """React to a reported brightness once it settles."""
+        # A pending service call already told us the final brightness.
+        if light not in self.dim_to_warm_requests and self._dim_to_warm_switch(light):
+            self._schedule_dim_to_warm(light, DIM_TO_WARM_DELAY)
+
+    async def _dim_to_warm_follow_up(self, light: str) -> None:
+        """Send the color that belongs to the new brightness of a light."""
+        requested = self.dim_to_warm_requests.pop(light, None)
+        state = self.hass.states.get(light)
+        if (
+            state is None
+            or state.state != STATE_ON
+            or self.turn_off_in_progress(light)
+            or (switch := self._dim_to_warm_switch(light)) is None
+        ):
+            return
+        context = switch.create_context("dim")
+        if requested is None:
+            timer = self.transition_timers.get(light)
+            if timer is not None and timer.is_running():
+                # These may be intermediate reports of our own transition.
+                self._schedule_dim_to_warm(
+                    light,
+                    timer.remaining_time() + DIM_TO_WARM_DELAY,
+                )
+                return
+            if not self._needs_dim_to_warm(switch, state):
+                return
+            # Find out first whether the color was changed together with the brightness.
+            await self.update_manually_controlled_from_untracked_change(
+                switch,
+                light,
+                force=False,
+                context=context,
+            )
+            if not switch.can_dim_to_warm(light):
+                return
+        await switch._adapt_light(
+            light,
+            context,
+            transition=switch.initial_transition,
+            adapt_brightness=False,
+            requested_brightness=requested,
+        )
+
+    def _needs_dim_to_warm(self, switch: AdaptiveSwitch, state: State) -> bool:
+        """Whether the last color we sent doesn't suit the reported brightness."""
+        if not (brightness := state.attributes.get(ATTR_BRIGHTNESS)):
+            return False
+        target = _color_mireds(
+            switch.dim_to_warm_target(state, brightness, switch.initial_transition),
+        )
+        sent = _color_mireds(self.last_service_data.get(state.entity_id, {}))
+        return target is not None and (
+            sent is None or abs(target - sent) > DIM_TO_WARM_MIN_MIRED_CHANGE
+        )
 
     def _intercepted_kelvin_to_rgb(
         self,
@@ -2809,8 +3144,14 @@ class AdaptiveLightingManager:
             key: value for key, value in params.items() if key not in excluded
         }
         # prepare_adaptation_data has refreshed the settings for the shared command.
+        adapt_brightness = (
+            LightControlAttributes.BRIGHTNESS in switch.enabled_adaptation_attributes
+        )
         partition_native_colors = LightControlAttributes.COLOR in axes and (
-            planckian_xy or switch._prefers_rgb_color(switch._prefer_rgb_color)
+            planckian_xy
+            or switch._prefers_rgb_color(switch._prefer_rgb_color)
+            # Lights returning to their own last brightness need their own color.
+            or (switch._dim_to_warm > 0 and not adapt_brightness)
         )
 
         shared_targets: list[str] = []
@@ -2826,6 +3167,11 @@ class AdaptiveLightingManager:
                     _supported_features(state),
                     switch._prefer_rgb_color,
                     transition,
+                    brightness=switch._expected_brightness(
+                        state,
+                        adapt_brightness=adapt_brightness,
+                        requested=_requested_brightness(params, state),
+                    ),
                 )
                 if partition_native_colors and index
                 else {}
@@ -2921,12 +3267,19 @@ class AdaptiveLightingManager:
         # With caller color preserved, any member with a brightness target can
         # supply the shared command. The first member may be an on/off-only light.
         first_service_data = None
+        # Resolve these before the adaptive brightness replaces the requested one.
+        requested_brightness = {
+            eid: _requested_brightness(data[CONF_PARAMS], state)
+            for eid in entity_ids
+            if (state := self.hass.states.get(eid)) is not None
+        }
         for eid in entity_ids if preserve_color else entity_ids[:1]:
             adaptation_data = await switch.prepare_adaptation_data(
                 eid,
                 transition,
                 adapt_color=False if preserve_color else None,
                 context=switch.create_context("adapt_lights", parent=call.context),
+                requested_brightness=requested_brightness.get(eid),
             )
             if adaptation_data is not None and (
                 first_service_data := await adaptation_data.next_service_call_data()
@@ -2983,6 +3336,7 @@ class AdaptiveLightingManager:
                     transition,
                     context=switch.create_context("adapt_lights", parent=call.context),
                     already_applied=already_applied,
+                    requested_brightness=requested_brightness.get(entity_id),
                 )
                 if adaptation_data is None or not adaptation_data.max_length:
                     continue
@@ -3390,6 +3744,7 @@ class AdaptiveLightingManager:
                 self.last_service_data.pop(light, None)
                 self.state_before_color_command.pop(light, None)
             self.cancel_ongoing_adaptation_calls(light)
+            self._cancel_dim_to_warm(light)
         if reset_manual_control:
             self._schedule_manual_control_state_update(*lights)
 
@@ -3708,6 +4063,8 @@ class AdaptiveLightingManager:
                     event.context.id,
                 )
                 # Note: the reset below already happened in `_service_interceptor_turn_on_handler`
+                # The light may have returned to another brightness than we expected.
+                self._dim_to_warm_reported(entity_id)
                 return
 
             self.reset(entity_id, reset_manual_control=False)
@@ -3741,6 +4098,13 @@ class AdaptiveLightingManager:
                     event,
                     turn_on_event=turn_on_event,
                 )
+        elif (
+            old_on
+            and new_on
+            and old_on.attributes.get(ATTR_BRIGHTNESS)
+            != new_on.attributes.get(ATTR_BRIGHTNESS)
+        ):
+            self._dim_to_warm_reported(entity_id)
 
     @callback
     def _schedule_recovery(

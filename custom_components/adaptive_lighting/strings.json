@@ -33,12 +33,14 @@
           "max_brightness": "max_brightness: Maximum brightness percentage. 💡",
           "min_color_temp": "min_color_temp: Warmest color temperature in Kelvin. 🔥",
           "max_color_temp": "max_color_temp: Coldest color temperature in Kelvin. ❄️",
+          "dim_to_warm": "dim_to_warm",
           "sleep_brightness": "sleep_brightness",
           "sleep_color_temp": "sleep_color_temp"
         },
         "data_description": {
           "interval": "Frequency to adapt the lights, in seconds. 🔄",
           "transition": "Duration of transition when lights change, in seconds. 🕑",
+          "dim_to_warm": "How much warmer each light gets as it dims, like an incandescent bulb. The adaptive color temperature applies at 100% brightness; at 12.5% and below its mireds are this percentage higher. 0 disables it. To keep a light's color following a brightness you set, use `take_over_control_mode: pause_changed`. 🕯️",
           "sleep_brightness": "Brightness percentage of lights in sleep mode. 😴",
           "sleep_color_temp": "Color temperature in sleep mode (used when `sleep_rgb_or_color_temp` is `color_temp`) in Kelvin. 😴"
         },
@@ -229,6 +231,10 @@
         "only_once": {
           "description": "Adapt lights only when they are turned on (`true`) or keep adapting them (`false`). 🔄",
           "name": "only_once"
+        },
+        "dim_to_warm": {
+          "description": "How much warmer each light gets as it dims, like an incandescent bulb. The adaptive color temperature applies at 100% brightness; at 12.5% and below its mireds are this percentage higher. 0 disables it. To keep a light's color following a brightness you set, use `take_over_control_mode: pause_changed`. 🕯️",
+          "name": "dim_to_warm"
         },
         "prefer_rgb_color": {
           "description": "Whether to prefer RGB color adjustment over light color temperature when possible. 🌈",

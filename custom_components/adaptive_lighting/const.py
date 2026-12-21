@@ -146,6 +146,14 @@ DOCS[CONF_USE_XY_FOR_COLOR_TEMP] = (
     "Ignored when `prefer_rgb_color` is enabled or when using the RGB sleep color."
 )
 
+CONF_DIM_TO_WARM, DEFAULT_DIM_TO_WARM = "dim_to_warm", 0
+DOCS[CONF_DIM_TO_WARM] = (
+    "How much warmer each light gets as it dims, like an incandescent bulb. The "
+    "adaptive color temperature applies at 100% brightness; at 12.5% and below its "
+    "mireds are this percentage higher. 0 disables it. To keep a light's color "
+    "following a brightness you set, use `take_over_control_mode: pause_changed`. 🕯️"
+)
+
 CONF_SEPARATE_TURN_ON_COMMANDS, DEFAULT_SEPARATE_TURN_ON_COMMANDS = (
     "separate_turn_on_commands",
     False,
@@ -420,6 +428,7 @@ BASIC_OPTIONS: set[str] = {
     CONF_MAX_BRIGHTNESS,
     CONF_MIN_COLOR_TEMP,
     CONF_MAX_COLOR_TEMP,
+    CONF_DIM_TO_WARM,
     CONF_SLEEP_BRIGHTNESS,
     CONF_SLEEP_COLOR_TEMP,
     CONF_TRANSITION,
@@ -445,6 +454,7 @@ VALIDATION_TUPLES: list[tuple[str, Any, Any]] = [
     (CONF_MAX_BRIGHTNESS, DEFAULT_MAX_BRIGHTNESS, int_between(1, 100)),
     (CONF_MIN_COLOR_TEMP, DEFAULT_MIN_COLOR_TEMP, int_between(1000, 10000)),
     (CONF_MAX_COLOR_TEMP, DEFAULT_MAX_COLOR_TEMP, int_between(1000, 10000)),
+    (CONF_DIM_TO_WARM, DEFAULT_DIM_TO_WARM, int_between(0, 100)),
     (CONF_PREFER_RGB_COLOR, DEFAULT_PREFER_RGB_COLOR, bool),
     (CONF_USE_XY_FOR_COLOR_TEMP, DEFAULT_USE_XY_FOR_COLOR_TEMP, bool),
     (CONF_SLEEP_BRIGHTNESS, DEFAULT_SLEEP_BRIGHTNESS, int_between(1, 100)),

@@ -24,6 +24,7 @@ nav = [
   { "Advanced" = [
     { "Brightness Modes" = "advanced/brightness-modes.md" },
     { "Intensity" = "advanced/intensity.md" },
+    { "Dim to Warm" = "advanced/dim-to-warm.md" },
     { "Manual Control" = "advanced/manual-control.md" },
     { "Sleep Mode" = "advanced/sleep-mode.md" },
   ] },

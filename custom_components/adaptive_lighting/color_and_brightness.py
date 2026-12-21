@@ -42,6 +42,9 @@ _ALLOWED_ORDERS = {_ORDER[i:] + _ORDER[:i] for i in range(len(_ORDER))}
 _POLAR_SUN_EVENT_OFFSET = timedelta(minutes=30)
 _POLAR_SUN_EVENT_EPSILON = timedelta(seconds=1)
 
+# Brightness percentage below which `dim_to_warm` doesn't warm lights any further.
+DIM_TO_WARM_FLOOR_PCT = 12.5
+
 utcnow: partial[datetime.datetime] = partial(datetime.datetime.now, UTC)
 utcnow.__doc__ = "Get now in UTC time."
 
@@ -690,6 +693,22 @@ class SunLightSettings:
         """
         dt = utcnow() + timedelta(seconds=transition or 0)
         return self.brightness_and_color(dt, is_sleep)
+
+
+def dim_to_warm_kelvin(
+    color_temp_kelvin: float,
+    brightness_pct: float,
+    dim_to_warm: float,
+) -> int:
+    """Warm a color temperature for a dimmed light.
+
+    HomeKit's Adaptive Lighting is linear in mireds between 100% and 12.5%
+    brightness and flat below that. The mireds grow by ``dim_to_warm`` percent
+    at the dim end, so that end tracks the sun together with the bright end.
+    """
+    dimmed = clamp((100 - brightness_pct) / (100 - DIM_TO_WARM_FLOOR_PCT), 0.0, 1.0)
+    # Multiplying mireds is dividing Kelvin.
+    return round(color_temp_kelvin / (1 + dim_to_warm / 100 * dimmed))
 
 
 def color_temperature_to_planckian_xy(color_temp_kelvin: float) -> tuple[float, float]:
