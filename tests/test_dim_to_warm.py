@@ -50,6 +50,7 @@ from homeassistant.components.light import (
 )
 from homeassistant.components.light import DATA_COMPONENT as LIGHT_COMPONENT
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
+from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
 from homeassistant.const import ATTR_ENTITY_ID, CONF_LIGHTS
 from homeassistant.core import Context
 from homeassistant.setup import async_setup_component
@@ -85,7 +86,8 @@ class _RecordingLight(LightEntity):
         self.commands = []
 
     async def async_turn_on(self, **kwargs):
-        self.commands.append(kwargs)
+        # HA before 2026.3 adds a legacy key in mireds.
+        self.commands.append({k: v for k, v in kwargs.items() if k != "color_temp"})
         self._attr_is_on = True
         for attr in (
             ATTR_BRIGHTNESS,
@@ -268,8 +270,8 @@ async def test_turn_on_at_requested_brightness(hass):
 
 async def test_color_only_profile_uses_each_last_brightness(hass):
     lights = [_RecordingLight(f"light_{b}", brightness=b) for b in (255, 128, 40)]
-    ids = [light.entity_id for light in lights]
     switch = await _setup(hass, *lights)
+    ids = [light.entity_id for light in lights]
     await switch.adapt_brightness_switch.async_turn_off()
     for light, brightness in zip(lights, (255, 128, 40), strict=True):
         light.report(brightness=brightness)
@@ -378,7 +380,12 @@ async def test_color_stays_when_adaptation_is_paused(hass, options):
 async def test_sleep_mode_uses_the_sleep_color(hass):
     light = _RecordingLight("light")
     switch = await _setup(hass, light, sleep_color_temp=2500, sleep_brightness=20)
-    await switch.sleep_mode_switch.async_turn_on()
+    await hass.services.async_call(
+        SWITCH_DOMAIN,
+        SERVICE_TURN_ON,
+        {ATTR_ENTITY_ID: switch.sleep_mode_switch.entity_id},
+        blocking=True,
+    )
     await _settle(hass, switch)
     assert light.color_temp_kelvin == 2500
     light.commands.clear()
@@ -435,11 +442,8 @@ async def test_color_follows_in_second_command(hass, options):
 
 async def test_turning_off_cancels_the_follow_up(hass):
     light = _RecordingLight("light")
-    switch = await _setup(
-        hass,
-        light,
-        **{CONF_SEPARATE_TURN_ON_COMMANDS: True, CONF_SEND_SPLIT_DELAY: 60_000},
-    )
+    switch = await _setup(hass, light, **{CONF_SEPARATE_TURN_ON_COMMANDS: True})
+    switch._send_split_delay = 60_000
     await _call_light(hass, SERVICE_TURN_ON, light.entity_id, brightness=64)
     await hass.async_block_till_done()
     assert light.entity_id in switch.manager.dim_to_warm_timers
